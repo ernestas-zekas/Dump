@@ -67,6 +67,6 @@ Pridėti prenumeruojamą kalendorių → įklijuokite `.ics` nuorodą.
   kuris kas paleidimą per API nunulina tą skaitiklį. Jei vis dėlto
   išsijungė (pvz. eiga nebuvo paleista >60 d.): Actions → pasirinkti eigą →
   `Enable workflow`, arba `gh workflow enable update-calendar.yml`.
-- Trys atskiri parseriai (pakuotės PDF / stiklas PDF / buitinės XLSX), nes
+- Atskiri parseriai (pakuotės PDF / stiklas PDF / bet kurios rūšies XLSX), nes
   kiekvieno dokumento formatas skiriasi. Mėnesiai skaitomi dinamiškai, tad
   veikia ir pasikeitus ketvirčiui.

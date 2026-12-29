@@ -6,8 +6,8 @@ Nuskaito UAB "Nemenčinės komunalininkas" puslapį, randa naujausius
 pakuočių / stiklo / buitinių atliekų grafikus, ištraukia datas jūsų
 adresui ir sugeneruoja .ics failą kalendoriaus prenumeratai.
 
-Kiekvienas iš trijų dokumentų yra KITOKIO formato, todėl kiekvienam
-yra atskira ištraukimo funkcija:
+Dokumentų formatai skiriasi (ir laikui bėgant keičiasi iš PDF į XLSX),
+todėl yra atskiros ištraukimo funkcijos:
 
   * parse_pakuotes_pdf  - PDF, kur adreso bloke yra jūsų gatvė ir eilutė
                           "Pakuotė 10 d. 11 d. 9 d." (po vieną dieną 3 mėn.).
@@ -15,8 +15,9 @@ yra atskira ištraukimo funkcija:
                           turi VIENĄ dieną per ketvirtį; kuriam mėnesiui ji
                           priklauso, nustatoma pagal skaičiaus x-poziciją
                           lentelėje (Liepa / Rugpjūtis / Rugsėjis stulpeliai).
-  * parse_buitines_xlsx - XLSX, kur datos surašytos tekstu ("8d., 22d.,")
-                          po kelias per mėnesį, mėnesiai - stulpeliuose.
+  * parse_xlsx          - XLSX (bet kuri rūšis; nuo 2027 m. visos trys), kur
+                          datos surašytos tekstu ("8d., 22d.,"), mėnesiai -
+                          stulpeliuose, eilutė - kiekvienam namui.
 
 SVARBU: jei scriptas negali rasti jūsų gatvės duomenų patikimai, jis
 NEPARAŠO klaidingų datų į kalendorių, tik įrašo įspėjimą į warnings.log.
@@ -48,7 +49,7 @@ STREET = os.environ.get("ADDR_STREET", "").strip()    # pvz. gatvės pavadinimas
 
 MONTH_NAMES = {
     "sausio": 1, "sausis": 1, "vasario": 2, "vasaris": 2, "kovo": 3, "kovas": 3,
-    "balandžio": 4, "balandis": 4, "gegužės": 5, "gegužis": 5, "birželio": 6, "birželis": 6,
+    "balandžio": 4, "balandis": 4, "gegužės": 5, "gegužis": 5, "gegužė": 5, "birželio": 6, "birželis": 6,
     "liepos": 7, "liepa": 7, "rugpjūčio": 8, "rugpjūtis": 8, "rugsėjo": 9, "rugsėjis": 9,
     "spalio": 10, "spalis": 10, "lapkričio": 11, "lapkritis": 11, "gruodžio": 12, "gruodis": 12,
 }
@@ -282,48 +283,64 @@ def parse_stiklas_pdf(content, kind_label="Stiklas"):
 
 
 # --------------------------------------------------------------------------
-# 3) BUITINĖS (XLSX): datos tekstu ("8d., 22d.,") po kelias per mėnesį,
-#    mėnesiai - stulpeliuose (Birželis ... Gruodis).
+# 3) XLSX (visos rūšys): datos tekstu ("8d., 22d.,"), mėnesiai - stulpeliuose.
 # --------------------------------------------------------------------------
 
-def parse_buitines_xlsx(content, kind_label="Buitinės atliekos"):
-    """Grąžina [(month_num, day), ...] arba None."""
+def _month_header(value):
+    """„Sausis" -> (1, None); „Gruodis '2026" -> (12, 2026); kita -> None."""
+    if not isinstance(value, str):
+        return None
+    m = re.fullmatch(r"([^\W\d_]+)\W*(20\d{2})?\W*", value.strip().lower())
+    if not m or m.group(1) not in MONTH_NAMES:
+        return None
+    return MONTH_NAMES[m.group(1)], int(m.group(2)) if m.group(2) else None
+
+
+def parse_xlsx(content, kind_label):
+    """Grąžina [(month_num, day, metai arba None), ...] arba None."""
     wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
     for ws in wb.worksheets:
-        rows = list(ws.iter_rows())
+        rows = list(ws.iter_rows(values_only=True))
 
         # Antraštės eilutė = ta, kurioje >=3 langeliai yra mėnesių pavadinimai.
-        month_cols = {}      # column_index -> month_num
-        header_idx = None
-        for ri, row in enumerate(rows):
-            found = {}
-            for cell in row:
-                if isinstance(cell.value, str):
-                    num = MONTH_NAMES.get(cell.value.strip().lower())
-                    if num:
-                        found[cell.column] = num
-            if len(found) >= 3:
-                month_cols, header_idx = found, ri
+        for header_idx, row in enumerate(rows):
+            month_cols = {i: h for i, h in enumerate(map(_month_header, row)) if h}
+            if len(month_cols) >= 3:
                 break
-        if not month_cols:
+        else:
             continue
 
-        # Duomenų eilutė su mūsų adresu.
-        for row in rows[header_idx + 1:]:
-            row_text = " ".join(str(c.value) for c in row if c.value is not None)
-            if VILLAGE in row_text and STREET in row_text:
-                pairs = []
-                for cell in row:
-                    if cell.column in month_cols and cell.value is not None:
-                        for d in re.findall(r'(\d{1,2})\s*d', str(cell.value)):
-                            pairs.append((month_cols[cell.column], int(d)))
-                if pairs:
-                    return pairs
-                log_warning(f"{kind_label}: rasta jūsų eilutė, bet nepavyko ištraukti dienų.")
-                return None
+        # Neatpažintas stulpelis tarp mėnesių reikštų tyliai prarastą mėnesį.
+        unknown = [row[i] for i in range(min(month_cols), len(row))
+                   if row[i] is not None and i not in month_cols]
+        if unknown:
+            log_warning(f"{kind_label}: neatpažinti stulpeliai antraštėje: {unknown}.")
+            return None
 
-        log_warning(f"{kind_label}: XLSX lape nerasta jūsų adreso eilutės.")
-        return None
+        # Gatvė gali turėti po eilutę kiekvienam namui - surenkame visų datas.
+        variants = set()
+        for row in rows[header_idx + 1:]:
+            row_text = " ".join(str(v) for v in row if v is not None)
+            if VILLAGE in row_text and STREET in row_text:
+                variants.add(tuple(
+                    (month, int(d), year)
+                    for i, (month, year) in month_cols.items()
+                    if row[i] is not None
+                    for d in re.findall(r'(\d{1,2})\s*d', str(row[i]))
+                ))
+
+        if not variants:
+            log_warning(f"{kind_label}: XLSX lape nerasta jūsų adreso eilutės.")
+            return None
+        if len(variants) > 1:
+            # Neaišku, kurios datos mūsų - geriau klaida nei neteisingas grafikas.
+            log_warning(f"{kind_label}: jūsų gatvės namams nurodytos skirtingos datos - reikia tikslinti pagal namo nr.")
+            return None
+        pairs = list(variants.pop())
+        if not pairs:
+            log_warning(f"{kind_label}: rasta jūsų eilutė, bet nepavyko ištraukti dienų.")
+            return None
+        return pairs
 
     log_warning(f"{kind_label}: XLSX faile nerasta antraštės su mėnesiais.")
     return None
@@ -334,13 +351,17 @@ def parse_buitines_xlsx(content, kind_label="Buitinės atliekos"):
 # --------------------------------------------------------------------------
 
 def to_dates(month_day_pairs, year):
-    """[(month_num, day), ...] -> [datetime.date, ...]."""
+    """[(month_num, day[, metai]), ...] -> [datetime.date, ...].
+
+    year - dokumento metai; naudojami, jei prie datos metai nenurodyti.
+    """
     dates = []
-    for month_num, day in month_day_pairs:
+    for month_num, day, *own_year in month_day_pairs:
+        date_year = (own_year[0] if own_year else None) or year
         try:
-            dates.append(datetime.date(year, month_num, int(day)))
+            dates.append(datetime.date(date_year, month_num, int(day)))
         except ValueError as e:
-            log_warning(f"Neteisinga data {year}-{month_num}-{day}: {e}")
+            log_warning(f"Neteisinga data {date_year}-{month_num}-{day}: {e}")
     return dates
 
 
@@ -390,22 +411,23 @@ def make_ics(events):
     return cal.to_ical()
 
 
-def handle_category(links, key, type_label, parser, is_xlsx_ok=False):
+def handle_category(links, key, type_label, pdf_parser):
     """Apdoroja vieną atliekų rūšį; grąžina įvykių sąrašą, žymi problemas."""
     if key not in links:
-        log_problem(type_label, f"nuorodos į grafiką nerasta puslapyje.")
+        log_problem(type_label, "nuorodos į grafiką nerasta puslapyje.")
         return []
     url = requests.compat.urljoin(BASE_URL, links[key])
     content = download(url)
-    if is_xlsx_ok and url.lower().endswith(".xlsx"):
-        result = parser(content, kind_label=type_label)
-    else:
-        result = parser(content, kind_label=type_label)
+    # Formatą nustatome pagal turinį (XLSX yra ZIP, prasideda „PK").
+    parser = parse_xlsx if content.startswith(b"PK") else pdf_parser
+    result = parser(content, kind_label=type_label)
     if not result:
         # detalią priežastį jau įrašė parseris; pažymime kaip realią problemą
         log_problem(type_label, "nepavyko ištraukti nė vienos datos (formatas pasikeitė?).")
         return []
-    return [(d, type_label) for d in to_dates(result, datetime.date.today().year)]
+    # Metai - iš failo pavadinimo: kitų metų grafikas įkeliamas dar gruodį.
+    year = _newness(links[key])[0] or datetime.date.today().year
+    return [(d, type_label) for d in to_dates(result, year)]
 
 
 def main():
@@ -423,21 +445,7 @@ def main():
 
     all_events += handle_category(links, "pakuotes", "Pakuočių atliekos", parse_pakuotes_pdf)
     all_events += handle_category(links, "stiklas", "Stiklo atliekos", parse_stiklas_pdf)
-
-    # Buitinės - XLSX (arba PDF, jei kada nors pasikeistų)
-    if "buitines" not in links:
-        log_problem("Buitinės atliekos", "nuorodos į grafiką nerasta puslapyje.")
-    else:
-        url = requests.compat.urljoin(BASE_URL, links["buitines"])
-        content = download(url)
-        if url.lower().endswith(".xlsx"):
-            result = parse_buitines_xlsx(content)
-        else:
-            result = parse_pakuotes_pdf(content, kind_label="Buitinės atliekos")
-        if result:
-            all_events += [(d, "Buitinės atliekos") for d in to_dates(result, datetime.date.today().year)]
-        else:
-            log_problem("Buitinės atliekos", "nepavyko ištraukti nė vienos datos (formatas pasikeitė?).")
+    all_events += handle_category(links, "buitines", "Buitinės atliekos", parse_pakuotes_pdf)
 
     if all_events:
         ics_bytes = make_ics(all_events)
